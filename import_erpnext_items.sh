@@ -28,8 +28,10 @@ DEFAULT_IS_STOCK_ITEM=1
 DEFAULT_DISABLED=0
 DEFAULT_IS_PURCHASE_ITEM=1
 DEFAULT_IS_SALES_ITEM=1
-# If your ERPNext has a custom field for image filename, set it here (e.g. "custom_image_filename").
-IMAGE_FILENAME_FIELD="image"
+# Keep empty to avoid writing source image filename into ERPNext's default Item.image field.
+IMAGE_FILENAME_FIELD=""
+# Custom doctype used to store source image paths for external integrations.
+IMAGE_PATH_DOCTYPE="External Item Image Path"
 # If your ERPNext uses a custom UPC field instead of "barcodes", set it here (e.g. "custom_upc").
 CUSTOM_UPC_FIELD=""
 
@@ -44,6 +46,7 @@ UPDATE_EXISTING=0
 
 TMPDIR_IMPORT=""
 BRAND_CACHE_FILE=""
+IMAGE_DOCTYPE_READY=0
 
 usage() {
   cat <<EOF
@@ -260,6 +263,146 @@ ensure_brand_exists() {
   return 1
 }
 
+prime_brand_cache() {
+  local start=0 page_size=500
+  while :; do
+    local fields url result status body count
+    fields="$(url_encode "[\"name\"]")"
+    url="${ERPNEXT_BASE_URL%/}/api/resource/Brand?fields=${fields}&limit_page_length=${page_size}&limit_start=${start}"
+    result="$(http_request GET "$url")"
+    status="$(printf '%s' "$result" | sed -n '1p')"
+    body="$(printf '%s' "$result" | sed -n '2,$p')"
+
+    if [[ "$status" != "200" ]]; then
+      log "WARN" "Could not pre-load Brand list (HTTP $status): $(pretty_error_message "$body")"
+      return 1
+    fi
+
+    count="$(printf '%s' "$body" | jq -r '.data | length' 2>/dev/null || echo 0)"
+    if [[ "$count" == "0" ]]; then
+      break
+    fi
+
+    printf '%s' "$body" | jq -r '.data[]?.name // empty' | while IFS= read -r b; do
+      [[ -n "$b" ]] && brand_cache_add "$b"
+    done
+    start=$((start + page_size))
+  done
+
+  log "INFO" "Pre-loaded existing brands into cache"
+  return 0
+}
+
+ensure_image_path_doctype_exists() {
+  if [[ $IMAGE_DOCTYPE_READY -eq 1 ]]; then
+    return 0
+  fi
+
+  local dt_enc dt_url result status body
+  dt_enc="$(url_encode "$IMAGE_PATH_DOCTYPE")"
+  dt_url="${ERPNEXT_BASE_URL%/}/api/resource/DocType/${dt_enc}"
+  result="$(http_request GET "$dt_url")"
+  status="$(printf '%s' "$result" | sed -n '1p')"
+  body="$(printf '%s' "$result" | sed -n '2,$p')"
+
+  if [[ "$status" == "200" ]]; then
+    IMAGE_DOCTYPE_READY=1
+    return 0
+  fi
+
+  if [[ "$status" != "404" ]]; then
+    log "ERROR" "Failed to check DocType '$IMAGE_PATH_DOCTYPE' (HTTP $status): $(pretty_error_message "$body")"
+    return 1
+  fi
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "INFO" "[DRY-RUN] Would create DocType: $IMAGE_PATH_DOCTYPE"
+    IMAGE_DOCTYPE_READY=1
+    return 0
+  fi
+
+  local payload
+  payload="$(jq -n --arg dt "$IMAGE_PATH_DOCTYPE" '
+    {
+      name: $dt,
+      module: "Custom",
+      custom: 1,
+      autoname: "field:item",
+      engine: "InnoDB",
+      fields: [
+        {fieldname: "item", fieldtype: "Link", options: "Item", label: "Item", reqd: 1, unique: 1, in_list_view: 1},
+        {fieldname: "image_path", fieldtype: "Data", label: "Image Path", reqd: 1, in_list_view: 1},
+        {fieldname: "source_item_id", fieldtype: "Int", label: "Source Item ID"}
+      ],
+      permissions: [
+        {role: "System Manager", read: 1, write: 1, create: 1, delete: 1}
+      ]
+    }'
+  )"
+  result="$(http_request POST "${ERPNEXT_BASE_URL%/}/api/resource/DocType" "$payload")"
+  status="$(printf '%s' "$result" | sed -n '1p')"
+  body="$(printf '%s' "$result" | sed -n '2,$p')"
+  if [[ "$status" =~ ^20[01]$ ]]; then
+    log "INFO" "Created DocType: $IMAGE_PATH_DOCTYPE"
+    IMAGE_DOCTYPE_READY=1
+    return 0
+  fi
+
+  log "ERROR" "Failed to create DocType '$IMAGE_PATH_DOCTYPE' (HTTP $status): $(pretty_error_message "$body")"
+  return 1
+}
+
+upsert_image_path_record() {
+  local item_code="$1" image_path="$2" source_item_id="$3"
+  [[ -z "$item_code" || -z "$image_path" ]] && return 0
+
+  if ! ensure_image_path_doctype_exists; then
+    return 1
+  fi
+
+  local dt_enc item_enc endpoint result status body payload
+  dt_enc="$(url_encode "$IMAGE_PATH_DOCTYPE")"
+  item_enc="$(url_encode "$item_code")"
+  endpoint="${ERPNEXT_BASE_URL%/}/api/resource/${dt_enc}/${item_enc}"
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "INFO" "[DRY-RUN] Would upsert $IMAGE_PATH_DOCTYPE for item '$item_code' with image '$image_path'"
+    return 0
+  fi
+
+  result="$(http_request GET "$endpoint")"
+  status="$(printf '%s' "$result" | sed -n '1p')"
+  payload="$(jq -n --arg item "$item_code" --arg path "$image_path" --argjson sid "${source_item_id:-null}" '
+    {
+      item: $item,
+      image_path: $path
+    } + (if $sid == null then {} else {source_item_id: $sid} end)
+  ')"
+
+  if [[ "$status" == "200" ]]; then
+    result="$(http_request PUT "$endpoint" "$payload")"
+    status="$(printf '%s' "$result" | sed -n '1p')"
+    body="$(printf '%s' "$result" | sed -n '2,$p')"
+    [[ "$status" =~ ^20[01]$ ]] && return 0
+    log "ERROR" "Failed to update image path record for '$item_code' (HTTP $status): $(pretty_error_message "$body")"
+    return 1
+  fi
+
+  if [[ "$status" != "404" ]]; then
+    body="$(printf '%s' "$result" | sed -n '2,$p')"
+    log "ERROR" "Failed to fetch image path record for '$item_code' (HTTP $status): $(pretty_error_message "$body")"
+    return 1
+  fi
+
+  result="$(http_request POST "${ERPNEXT_BASE_URL%/}/api/resource/${dt_enc}" "$payload")"
+  status="$(printf '%s' "$result" | sed -n '1p')"
+  body="$(printf '%s' "$result" | sed -n '2,$p')"
+  [[ "$status" =~ ^20[01]$ ]] && return 0
+
+  log "ERROR" "Failed to create image path record for '$item_code' (HTTP $status): $(pretty_error_message "$body")"
+  return 1
+}
+
 item_exists() {
   local item_code="$1"
   local enc_code url result status
@@ -453,6 +596,7 @@ while i < n:
         "is_sales_item": row.get("is_sales_item"),
         "disabled": row.get("disabled"),
         "description": row.get("description"),
+        "source_item_id": row.get("source_item_id"),
     }
     print(json.dumps(out, ensure_ascii=False))
 PY
@@ -508,16 +652,24 @@ main() {
   log "INFO" "Dry run: $DRY_RUN | Update existing: $UPDATE_EXISTING"
   log "INFO" "API key: $(mask_secret "$ERPNEXT_API_KEY") | API secret: $(mask_secret "$ERPNEXT_API_SECRET")"
 
+  prime_brand_cache || true
+  if ! ensure_image_path_doctype_exists; then
+    log "ERROR" "Cannot continue without image path DocType support."
+    exit 1
+  fi
+
   local total=0 ok=0 skipped=0 failed=0 warned=0
 
   while IFS= read -r item_json; do
     [[ -z "$item_json" ]] && continue
     total=$((total + 1))
 
-    local item_code item_name brand
+    local item_code item_name brand image_filename source_item_id
     item_code="$(printf '%s' "$item_json" | jq -r '.item_code // ""')"
     item_name="$(printf '%s' "$item_json" | jq -r '.item_name // ""')"
     brand="$(printf '%s' "$item_json" | jq -r '.brand // ""')"
+    image_filename="$(printf '%s' "$item_json" | jq -r '.image_filename // ""')"
+    source_item_id="$(printf '%s' "$item_json" | jq -r '.source_item_id // empty')"
 
     if ! validate_item_json "$item_json"; then
       warned=$((warned + 1))
@@ -539,6 +691,11 @@ main() {
     fi
 
     if [[ $exists -eq 1 && $UPDATE_EXISTING -eq 0 ]]; then
+      if ! upsert_image_path_record "$item_code" "$image_filename" "$source_item_id"; then
+        failed=$((failed + 1))
+        append_report "$item_code" "$item_name" "$brand" "FAILED" "Image path upsert failed"
+        continue
+      fi
       skipped=$((skipped + 1))
       log "INFO" "Item exists, skipping: $item_code"
       append_report "$item_code" "$item_name" "$brand" "SKIPPED" "Item exists"
@@ -574,6 +731,11 @@ main() {
     body="$(printf '%s' "$result" | sed -n '2,$p')"
 
     if [[ "$status" =~ ^20[01]$ ]]; then
+      if ! upsert_image_path_record "$item_code" "$image_filename" "$source_item_id"; then
+        failed=$((failed + 1))
+        append_report "$item_code" "$item_name" "$brand" "FAILED" "Image path upsert failed"
+        continue
+      fi
       ok=$((ok + 1))
       if [[ $exists -eq 1 ]]; then
         log "INFO" "Updated Item: $item_code"
